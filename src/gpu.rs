@@ -472,12 +472,13 @@ pub fn plan() -> Vec<Gpu> {
 // ---------------------------------------------------------------------------
 // Remembered speeds
 
-/// Where the speed of every GPU (seconds of video per second, per stream)
-/// is kept between imports, so the next import ranks them from the start.
+/// Where the speed of every GPU (seconds of 4K60 video per second, per
+/// stream) is kept between imports, so the next import ranks them from the
+/// start.
 fn speeds_file() -> Option<PathBuf> {
     crate::paths::Paths::from_env()
         .ok()
-        .map(|p| p.state.join("gpu-speeds"))
+        .map(|p| p.state.join("gpu-speeds-4k60"))
 }
 
 static SPEEDS_LOCK: Mutex<()> = Mutex::new(());

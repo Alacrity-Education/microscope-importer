@@ -7,7 +7,9 @@
 //!
 //! 1. the largest unit it can finish before the projected end of the whole
 //!    job (all work left, spread over every slot at its GPU's speed, but no
-//!    earlier than the longest unit already running), else
+//!    earlier than the longest unit already running, nor than the largest
+//!    unit left could finish on the best slot - so a unit too big for the
+//!    projected end goes first, to the fastest slot), else
 //! 2. the smallest unit, if no other slot (counting the time until its
 //!    current unit is done) would finish that unit sooner, else
 //! 3. nothing for now: it waits and asks again as the picture changes.
@@ -72,6 +74,8 @@ pub struct Board {
     /// What every slot is doing.
     pub running: Vec<Option<Running>>,
     pub gpus: Vec<GpuSpeed>,
+    /// Whether a unit's speed counts towards its GPU's measured speed.
+    pub learn: Vec<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,13 +93,23 @@ impl Board {
         let mut pending: Vec<usize> = (0..sizes.len()).collect();
         pending.sort_by(|&a, &b| sizes[b].total_cmp(&sizes[a]).then(a.cmp(&b)));
         let slot_gpu: Vec<usize> = (0..gpus * streams).map(|s| s / streams).collect();
+        let units = sizes.len();
         Board {
             sizes,
             pending,
             running: vec![None; slot_gpu.len()],
             slot_gpu,
             gpus: priors.iter().map(|&p| GpuSpeed::new(p)).collect(),
+            learn: vec![true; units],
         }
+    }
+
+    /// Units whose speed is not typical (`false`) leave the GPU speeds
+    /// alone.
+    pub fn learning_from(mut self, learn: Vec<bool>) -> Self {
+        assert_eq!(learn.len(), self.sizes.len());
+        self.learn = learn;
+        self
     }
 
     /// Measured speed of a GPU, per stream, counting units still running.
@@ -104,6 +118,9 @@ impl Board {
         let (mut done, mut busy) = (g.done, g.busy);
         for (s, r) in self.running.iter().enumerate() {
             if let (Some(r), true) = (r, self.slot_gpu[s] == gpu) {
+                if !self.learn[r.unit] {
+                    continue;
+                }
                 done += r.done;
                 busy += r.elapsed.as_secs_f64();
             }
@@ -154,7 +171,14 @@ impl Board {
             .live_slots()
             .map(|s| self.free_in(s))
             .fold(0.0, f64::max);
-        let end = (left / capacity).max(longest);
+        // A unit larger than that cannot finish before it anywhere: it
+        // sets the end itself, as early as the best slot could finish it.
+        let largest = self.sizes[self.pending[0]];
+        let fat = self
+            .live_slots()
+            .map(|s| self.free_in(s) + largest / self.rate(self.slot_gpu[s]))
+            .fold(f64::INFINITY, f64::min);
+        let end = (left / capacity).max(longest).max(fat);
         // `pending` is largest first.
         if let Some(&u) = self
             .pending
@@ -196,8 +220,10 @@ impl Board {
         };
         let g = &mut self.gpus[self.slot_gpu[slot]];
         if ok {
-            g.done += r.total;
-            g.busy += r.elapsed.as_secs_f64();
+            if self.learn[r.unit] {
+                g.done += r.total;
+                g.busy += r.elapsed.as_secs_f64();
+            }
         } else {
             g.failed = true;
             let pos = self
@@ -344,10 +370,42 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_bigger_than_the_rest_starts_first_on_the_fastest_gpu() {
+        // The real case: one long repaired file among 4K segments.
+        let mut sizes = vec![60.0; 6];
+        sizes.push(124.0);
+        sizes.extend([25.0, 20.0, 2.0]);
+        let speeds = [1.9, 1.9, 1.8];
+        let b = Board::new(sizes.clone(), &speeds, 2);
+        // Slot 0 is on a fastest GPU: it takes the big unit straight away.
+        assert_eq!(b.pick(0), Pick::Unit(6));
+        let (t, per_gpu) = simulate(sizes.clone(), &speeds, &speeds, 2);
+        assert!(
+            per_gpu[0].contains(&6) || per_gpu[1].contains(&6),
+            "{per_gpu:?}"
+        );
+        // It bounds the job: done when the big unit is.
+        assert!(t < 124.0 / 1.9 + 1.0, "{t}");
+    }
+
+    #[test]
     fn equal_gpus_share_the_work() {
         let (t, per_gpu) = simulate(vec![30.0; 12], &[1.0, 1.0, 1.0], &[1.0, 1.0, 1.0], 2);
         assert!((t - 60.0).abs() < 1.0, "{t}");
         assert!(per_gpu.iter().all(|u| u.len() == 4), "{per_gpu:?}");
+    }
+
+    #[test]
+    fn untypical_units_do_not_teach_the_speed() {
+        let mut b = Board::new(vec![60.0, 60.0], &[1.0], 1).learning_from(vec![false, true]);
+        b.start(0, 0);
+        let r = b.running[0].as_mut().unwrap();
+        r.done = 60.0;
+        r.elapsed = Duration::from_secs(1); // 60x: a repair of mostly gaps
+        assert_eq!(b.rate(0), 1.0);
+        b.finish(0, true);
+        assert_eq!(b.rate(0), 1.0);
+        assert_eq!(b.measured(), vec![None]);
     }
 
     #[test]

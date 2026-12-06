@@ -73,6 +73,8 @@ pub struct JobState {
     pub error: Option<String>,
     pub recordings: usize,
     pub damaged: Vec<String>,
+    /// The damaged videos that were repaired.
+    pub repaired: Vec<String>,
     pub unreadable: Vec<String>,
     pub finished_at: Option<Instant>,
 }
@@ -158,6 +160,7 @@ pub fn start(device: Device, paths: Paths, cal: Arc<Mutex<Calibration>>) -> Arc<
             error: None,
             recordings: 0,
             damaged: Vec::new(),
+            repaired: Vec::new(),
             unreadable: Vec::new(),
             finished_at: None,
         }),
@@ -635,6 +638,7 @@ fn run(job: &Job, paths: &Paths) -> Result<()> {
     job.update(|s| {
         s.recordings = report.outputs.len();
         s.damaged = report.damaged;
+        s.repaired = report.repaired;
         s.unreadable = report.unreadable;
         s.detail = String::new();
     });
@@ -675,6 +679,7 @@ mod tests {
                 error: None,
                 recordings: 0,
                 damaged: Vec::new(),
+                repaired: Vec::new(),
                 unreadable: Vec::new(),
                 finished_at: None,
             }),

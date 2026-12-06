@@ -54,12 +54,34 @@ fn segment(dir: &Path, name: &str, secs: u32) -> PathBuf {
 }
 
 /// Overwrite a stretch in the middle of the media data with garbage.
-fn corrupt(path: &Path) {
-    let mut data = fs::read(path).unwrap();
-    let mid = data.len() / 2;
-    for b in &mut data[mid..mid + 4096] {
-        *b = 0xFF;
+/// Byte range of the payload of the top-level `mdat` box.
+fn mdat(data: &[u8]) -> std::ops::Range<usize> {
+    let mut at = 0;
+    while at + 8 <= data.len() {
+        let size = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        if &data[at + 4..at + 8] == b"mdat" {
+            return at + 8..at + size;
+        }
+        at += size;
     }
+    panic!("no mdat");
+}
+
+/// The usual card damage: two 4 KiB blocks in the middle of the media data
+/// that were never written (zeros). Repairable.
+fn hole(path: &Path) {
+    let mut data = fs::read(path).unwrap();
+    let m = mdat(&data);
+    let at = (m.start + m.len() / 2) & !4095;
+    data[at..at + 8192].fill(0);
+    fs::write(path, data).unwrap();
+}
+
+/// No intact frame left: all media data zeroed. Beyond repair.
+fn destroy(path: &Path) {
+    let mut data = fs::read(path).unwrap();
+    let m = mdat(&data);
+    data[m].fill(0);
     fs::write(path, data).unwrap();
 }
 
@@ -102,7 +124,7 @@ fn joins_segments_and_replaces_damaged_ones_with_black() {
     let out = tmp.path().join("videos");
     fs::create_dir_all(&originals).unwrap();
 
-    // Recording 1: 60 + 60 + 10 s, the middle segment damaged.
+    // Recording 1: 60 + 60 + 10 s, the middle segment damaged beyond repair.
     // Recording 2: a lone short clip 30 s after recording 1 ends.
     let files = vec![
         segment(&originals, "20260101100000_000001A.MP4", 60),
@@ -110,11 +132,12 @@ fn joins_segments_and_replaces_damaged_ones_with_black() {
         segment(&originals, "20260101100200_000003A.MP4", 10),
         segment(&originals, "20260101100240_000004A.MP4", 5),
     ];
-    corrupt(&files[1]);
+    destroy(&files[1]);
 
     let progress = Recorder::default();
     let report =
         stitch::stitch(&files, &originals, &out, &AtomicBool::new(false), &progress).unwrap();
+    assert!(report.repaired.is_empty());
 
     assert_eq!(
         report.damaged,
@@ -229,12 +252,13 @@ fn a_lone_damaged_segment_is_written_unchanged() {
     let originals = tmp.path().join("orig");
     let out = tmp.path().join("videos");
     fs::create_dir_all(&originals).unwrap();
-    // A short damaged clip, 20 s after a clean one: a recording of its own.
+    // A short clip damaged beyond repair, 20 s after a clean one: a
+    // recording of its own.
     let files = vec![
         segment(&originals, "20260101100000_000001C.MP4", 10),
         segment(&originals, "20260101100030_000002C.MP4", 10),
     ];
-    corrupt(&files[1]);
+    destroy(&files[1]);
     let progress = Recorder::default();
     let report =
         stitch::stitch(&files, &originals, &out, &AtomicBool::new(false), &progress).unwrap();
@@ -257,4 +281,60 @@ fn a_lone_damaged_segment_is_written_unchanged() {
     assert!(!advanced.iter().any(|(k, _)| *k == StageKind::Black));
     let damaged = fs::read_to_string(originals.join(stitch::DAMAGED_LEDGER)).unwrap();
     assert_eq!(damaged.trim(), "20260101100030_000002C.MP4");
+}
+
+#[test]
+fn damaged_segments_are_repaired() {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not installed - skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let originals = tmp.path().join("orig");
+    let out = tmp.path().join("videos");
+    fs::create_dir_all(&originals).unwrap();
+    // A recording of 60 + 60 + 10 s with a hole in the middle segment, and
+    // a lone clip with a hole.
+    let files = vec![
+        segment(&originals, "20260101100000_000001D.MP4", 60),
+        segment(&originals, "20260101100100_000002D.MP4", 60),
+        segment(&originals, "20260101100200_000003D.MP4", 10),
+        segment(&originals, "20260101100300_000004D.MP4", 20),
+    ];
+    hole(&files[1]);
+    hole(&files[3]);
+    assert_ne!(decode_errors(&files[1]), "", "the hole must be noticed");
+
+    let progress = Recorder::default();
+    let report =
+        stitch::stitch(&files, &originals, &out, &AtomicBool::new(false), &progress).unwrap();
+    let mut repaired = report.repaired.clone();
+    repaired.sort();
+    assert_eq!(
+        repaired,
+        ["20260101100100_000002D.MP4", "20260101100300_000004D.MP4"]
+    );
+    assert_eq!(report.damaged.len(), 2);
+    // No black filler anywhere: the good frames are kept.
+    let advanced = progress.advanced.lock().unwrap();
+    assert!(!advanced.iter().any(|(k, _)| *k == StageKind::Black));
+    assert_eq!(report.outputs.len(), 2);
+    for (o, secs) in [(&report.outputs[0], 130.0), (&report.outputs[1], 20.0)] {
+        assert!(
+            (duration(o) - secs).abs() < 0.5,
+            "{} lasts {}",
+            o.display(),
+            duration(o)
+        );
+        assert_eq!(decode_errors(o), "", "{} must decode cleanly", o.display());
+    }
+    // Only a few frames are missing from the repaired segment.
+    let frames = stitch::probe(&report.outputs[1]).unwrap().frames.unwrap();
+    assert!((570..600).contains(&frames), "{frames}");
+    // The damaged originals sit unchanged next to the recordings.
+    assert_eq!(report.as_is.len(), 2);
+    assert_eq!(
+        fs::read(out.join("20260101100300_000004D.MP4")).unwrap(),
+        fs::read(&files[3]).unwrap()
+    );
 }

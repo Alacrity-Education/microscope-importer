@@ -413,9 +413,16 @@ fn view(e: &Entry) -> View {
             Style::new().fg(Color::Magenta),
         ));
     }
-    if !s.damaged.is_empty() {
+    if !s.repaired.is_empty() {
         info.push(Span::styled(
-            format!("   {} damaged → black, copied as-is", s.damaged.len()),
+            format!("   {} damaged → repaired, copied as-is", s.repaired.len()),
+            Style::new().fg(Color::Yellow),
+        ));
+    }
+    let lost = s.damaged.len().saturating_sub(s.repaired.len());
+    if lost > 0 {
+        info.push(Span::styled(
+            format!("   {lost} damaged beyond repair → black, copied as-is"),
             Style::new().fg(Color::Red),
         ));
     }

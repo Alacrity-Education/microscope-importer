@@ -33,6 +33,7 @@ use serde_json::Value;
 
 use crate::estimate::StageKind;
 use crate::gpu::{self, Gpu};
+use crate::repair::{self, Damage};
 use crate::schedule::{Board, Pick};
 use crate::util::{self, days_from_civil, log, unique_path};
 
@@ -187,6 +188,9 @@ pub struct Clip {
     pub probe: Option<Probe>,
     /// Decoding reported errors.
     pub bad: bool,
+    /// For a damaged clip: the packets to drop to repair it; `None` if it
+    /// cannot be repaired (no intact frame).
+    pub repair: Option<Damage>,
 }
 
 impl Clip {
@@ -200,6 +204,7 @@ impl Clip {
             cam: parse_name(&name),
             probe: None,
             bad: false,
+            repair: None,
             name,
             path,
         }
@@ -209,8 +214,67 @@ impl Clip {
         self.probe.as_ref().map_or(0.0, |p| p.duration)
     }
 
+    /// Damaged beyond repair: black filler stands in for it.
+    fn filler(&self) -> bool {
+        self.bad && self.repair.is_none()
+    }
+
     fn end(&self) -> f64 {
         self.cam.as_ref().map_or(0.0, |c| c.start as f64) + self.duration()
+    }
+}
+
+/// Whether two stream signatures match. A field ffprobe could not
+/// determine (a file without a single decodable frame has no profile or
+/// pixel format) matches anything.
+pub fn signatures_match(a: &str, b: &str) -> bool {
+    let unknown = |f: &str| f == "\"unknown\"" || f == "null";
+    let (sa, sb): (Vec<&str>, Vec<&str>) = (a.split(';').collect(), b.split(';').collect());
+    sa.len() == sb.len()
+        && sa.iter().zip(&sb).all(|(x, y)| {
+            let (fx, fy): (Vec<&str>, Vec<&str>) = (x.split(',').collect(), y.split(',').collect());
+            fx.len() == fy.len()
+                && fx
+                    .iter()
+                    .zip(&fy)
+                    .all(|(p, q)| p == q || unknown(p) || unknown(q))
+        })
+}
+
+/// A clip beyond repair may lack stream parameters ffprobe gets from
+/// decoded frames; its filler borrows them from an intact clip of the same
+/// recording.
+fn borrow_params(clips: &mut [Clip], groups: &[Vec<usize>]) {
+    const KEYS: [&str; 7] = [
+        "profile",
+        "pix_fmt",
+        "color_range",
+        "color_space",
+        "color_transfer",
+        "color_primaries",
+        "time_base",
+    ];
+    for g in groups {
+        let Some(donor) = g
+            .iter()
+            .find(|&&i| !clips[i].bad)
+            .and_then(|&i| clips[i].probe.as_ref().map(|p| p.video.clone()))
+        else {
+            continue;
+        };
+        for &i in g {
+            if !clips[i].filler() {
+                continue;
+            }
+            if let Some(p) = clips[i].probe.as_mut() {
+                for k in KEYS {
+                    let missing = p.video[k].as_str().is_none_or(|v| v == "unknown");
+                    if missing && !donor[k].is_null() {
+                        p.video[k] = donor[k].clone();
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -248,7 +312,10 @@ pub fn group(clips: &[Clip]) -> Vec<Vec<usize>> {
                 && (chain.len() == 1 || seg == segment_length(first.duration()))
                 && cam.counter == prev_cam.counter + 1
                 && gap.abs() <= MAX_GAP
-                && prev.probe.as_ref().map(|p| &p.signature) == Some(&probe.signature);
+                && prev
+                    .probe
+                    .as_ref()
+                    .is_some_and(|p| signatures_match(&p.signature, &probe.signature));
             if joins {
                 groups[g].push(i);
                 continue;
@@ -299,8 +366,11 @@ pub trait Progress: Sync {
 #[derive(Debug, Default)]
 pub struct Report {
     pub outputs: Vec<PathBuf>,
-    /// Decoded with errors; replaced by black filler.
+    /// Decoded with errors: repaired, or replaced by black filler.
     pub damaged: Vec<String>,
+    /// The damaged files that were repaired (the others got black filler,
+    /// or are a recording of their own unchanged).
+    pub repaired: Vec<String>,
     /// Could not be used at all; left out of every recording.
     pub unreadable: Vec<String>,
     /// Damaged and unreadable files placed unchanged next to the
@@ -631,13 +701,32 @@ fn transcode(
     let mut args: Vec<OsString> = vec!["-y".into()];
     args.extend(gpu::device_args(av1.gpu));
     let mut filters: Vec<String> = Vec::new();
+    // A repaired clip: the damaged packets never reach the decoder, and the
+    // gaps they leave are filled by repeating the neighbouring good frame.
+    let fill = clip.repair.as_ref().map(|d| {
+        let mut f = format!(
+            "fps=fps={}:start_time=0",
+            v["r_frame_rate"].as_str().unwrap_or("30/1")
+        );
+        if d.tail_secs > 0.0 {
+            f += &format!(",tpad=stop_mode=clone:stop_duration={:.6}", d.tail_secs);
+        }
+        f
+    });
     if hw_decode {
         args.extend(gpu::hw_decode_args());
+        filters.extend(fill.clone());
         filters.extend(gpu::color_filter(v));
         filters.extend(gpu::hw_frames_filter(av1.gpu).map(String::from));
     } else {
+        // Repeat frames after the upload: repeating them before it runs
+        // out of upload surfaces.
         filters.extend(gpu::color_filter(v));
         filters.push(gpu::upload_filter(av1.gpu));
+        filters.extend(fill.clone());
+    }
+    if let Some(d) = &clip.repair {
+        args.extend(repair::input_args(d, target)?);
     }
     args.extend(["-i".into(), clip.path.clone().into()]);
     args.extend(["-map", "0:v:0", "-map", "0:a?"].map(OsString::from));
@@ -645,6 +734,9 @@ fn transcode(
         args.extend(["-vf".into(), filters.join(",").into()]);
     }
     args.extend(gpu::encoder_args(av1.gpu, av1.quality));
+    if clip.repair.is_some() {
+        args.extend(["-t".into(), format!("{:.6}", p.duration).into()]);
+    }
     args.extend(
         [
             "-g",
@@ -695,9 +787,11 @@ fn check_part(part: &Path, clip: &Clip) -> Result<Probe> {
     Ok(got)
 }
 
-/// Encode one unit of work on a GPU into `target`: the clip re-encoded, or
-/// black filler for a damaged clip. A failed GPU decode is retried with
-/// software decoding (the encode stays on the GPU).
+/// Encode one unit of work on a GPU into `target`: the clip re-encoded
+/// (repaired if damaged), or black filler for a clip beyond repair. A failed
+/// GPU decode is retried with software decoding (the encode stays on the
+/// GPU). A repair that fails or does not decode cleanly gives way to black
+/// filler. Returns the part's probe and whether it is filler.
 fn encode_unit(
     clip: &Clip,
     target: &Path,
@@ -705,11 +799,14 @@ fn encode_unit(
     av1: Av1,
     cancel: &AtomicBool,
     mut on_secs: impl FnMut(f64),
-) -> Result<Probe> {
-    if clip.bad {
+) -> Result<(Probe, bool)> {
+    let black = |on_secs: &mut dyn FnMut(f64)| -> Result<(Probe, bool)> {
         fs::create_dir_all(scratch)?;
-        make_black(clip, target, scratch, Some(av1), cancel, &mut on_secs)?;
-        return check_part(target, clip);
+        make_black(clip, target, scratch, Some(av1), cancel, on_secs)?;
+        Ok((check_part(target, clip)?, true))
+    };
+    if clip.filler() {
+        return black(&mut on_secs);
     }
     let mut out = transcode(clip, target, av1, true, cancel, &mut on_secs)?;
     if !out.success {
@@ -721,6 +818,26 @@ fn encode_unit(
         ));
         out = transcode(clip, target, av1, false, cancel, &mut on_secs)?;
     }
+    if clip.repair.is_some() {
+        let repaired = out.success
+            && check_part(target, clip).is_ok()
+            && decodes_cleanly(target, clip.duration(), cancel, |_| {})?;
+        if repaired {
+            return Ok((check_part(target, clip)?, false));
+        }
+        log(format!(
+            "repair of {} failed, black filler instead: {}",
+            clip.name,
+            out.stderr.lines().take(3).collect::<Vec<_>>().join(" | ")
+        ));
+        if !black_supported(clip) {
+            bail!("cannot repair {} nor replace it by filler", clip.name);
+        }
+        if out.success {
+            on_secs(-clip.duration());
+        }
+        return black(&mut on_secs);
+    }
     if !out.success {
         bail!(
             "{} cannot encode {}: {}",
@@ -729,7 +846,27 @@ fn encode_unit(
             out.stderr.trim()
         );
     }
-    check_part(target, clip)
+    Ok((check_part(target, clip)?, false))
+}
+
+/// Repair a damaged clip as a stream copy: its damaged packets left out.
+/// The result has to decode cleanly.
+fn repair_copy(clip: &Clip, target: &Path, cancel: &AtomicBool) -> Result<Probe> {
+    let d = clip.repair.as_ref().context("nothing to repair")?;
+    let mut args: Vec<OsString> = vec!["-y".into()];
+    args.extend(repair::input_args(d, target)?);
+    args.extend(["-i".into(), clip.path.clone().into()]);
+    args.extend(["-map", "0", "-c", "copy", "-map_metadata", "0"].map(OsString::from));
+    args.push(target.into());
+    let out = run_ffmpeg(&args, cancel, |_| {})?;
+    if !out.success {
+        bail!("cannot repair {}: {}", clip.name, out.stderr.trim());
+    }
+    let got = probe(target).with_context(|| format!("repair of {} is unreadable", clip.name))?;
+    if !decodes_cleanly(target, got.duration, cancel, |_| {})? {
+        bail!("repair of {} still has decode errors", clip.name);
+    }
+    Ok(got)
 }
 
 /// Serialises the choice of output names between concurrent imports.
@@ -873,7 +1010,7 @@ fn concat(
         progress.detail("Verifying joined recording".into());
         let good: f64 = pieces
             .iter()
-            .filter(|p| !p.clip.bad)
+            .filter(|p| !p.clip.filler())
             .map(|p| p.clip.size as f64)
             .sum();
         let mut reported = 0.0;
@@ -894,20 +1031,37 @@ fn concat(
     Ok(())
 }
 
-/// Join one recording of camera segments as a stream copy, encoding H.264
-/// black filler for damaged ones.
+/// Join one recording of camera segments as a stream copy: damaged ones
+/// repaired (their damaged packets left out), or replaced by H.264 black
+/// filler when they cannot be. Returns the names of the clips that got
+/// filler.
 fn join(
     clips: &[&Clip],
     target: &Path,
     out_dir: &Path,
     cancel: &AtomicBool,
     progress: &dyn Progress,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let scratch = scratch_dir(out_dir)?;
     let _cleanup = Cleanup(vec![scratch.clone()]);
     let mut pieces = Vec::new();
+    let mut filled = Vec::new();
     for (i, &clip) in clips.iter().enumerate() {
-        let piece = if clip.bad {
+        let mut repaired = None;
+        if clip.repair.is_some() {
+            progress.detail(format!("Repairing damaged {}", clip.name));
+            let path = scratch.join(format!("repaired{i}.mp4"));
+            match repair_copy(clip, &path, cancel) {
+                Ok(p) => repaired = Some((path, p.frames)),
+                Err(e) if e.is::<Cancelled>() => return Err(e),
+                Err(e) if black_supported(clip) => log(format!("{e:#}; black filler instead")),
+                Err(e) => return Err(e),
+            }
+        }
+        let piece = if let Some((path, frames)) = repaired {
+            Piece { path, clip, frames }
+        } else if clip.bad {
+            filled.push(clip.name.clone());
             progress.stage(Some(StageKind::Black));
             progress.detail(format!("Black filler for damaged {}", clip.name));
             let black = scratch.join(format!("black{i}.mp4"));
@@ -928,15 +1082,15 @@ fn join(
         };
         pieces.push(piece);
     }
-    let has_black = clips.iter().any(|c| c.bad);
+    let damaged = clips.iter().any(|c| c.bad);
     progress.stage(Some(StageKind::Join));
-    if has_black {
+    if damaged {
         // The verify stage follows the join directly.
         let r = concat(&pieces, target, out_dir, true, cancel, &StageAs(progress));
         progress.stage(Some(StageKind::Join));
-        return r;
+        return r.map(|()| filled);
     }
-    concat(&pieces, target, out_dir, false, cancel, progress)
+    concat(&pieces, target, out_dir, false, cancel, progress).map(|()| filled)
 }
 
 /// Progress that makes Verify the running stage once verification starts.
@@ -1013,6 +1167,36 @@ fn check_clips(clips: &mut [Clip], cancel: &AtomicBool, progress: &dyn Progress)
     if cancel.load(Ordering::Relaxed) {
         return Err(Cancelled.into());
     }
+
+    // Find what to cut out of every damaged clip to repair it.
+    let damaged: f64 = clips.iter().filter(|c| c.bad).map(|c| c.size as f64).sum();
+    progress.set_total(
+        StageKind::Check,
+        clips.iter().map(|c| c.size as f64).sum::<f64>() + damaged,
+    );
+    for clip in clips.iter_mut().filter(|c| c.bad) {
+        let Some(p) = &clip.probe else {
+            progress.advance(StageKind::Check, clip.size as f64);
+            continue;
+        };
+        progress.detail(format!("Analysing damaged {}", clip.name));
+        clip.repair = match repair::analyse(&clip.path, p, cancel) {
+            Ok(d) => d,
+            Err(e) if e.is::<Cancelled>() => return Err(e),
+            Err(e) => {
+                log(format!("cannot analyse {}: {e:#}", clip.name));
+                None
+            }
+        };
+        match &clip.repair {
+            Some(d) => log(format!("{}: {}", clip.name, d.describe())),
+            None => log(format!(
+                "{}: no intact frame, cannot be repaired",
+                clip.name
+            )),
+        }
+        progress.advance(StageKind::Check, clip.size as f64);
+    }
     Ok(())
 }
 
@@ -1043,15 +1227,16 @@ pub fn stitch_with(
     let mut clips: Vec<Clip> = files.iter().cloned().map(Clip::new).collect();
     check_clips(&mut clips, cancel, progress)?;
 
-    // Files that cannot be replaced by filler are left out of every
-    // recording; the counter gap they leave splits the recording there.
+    // Files that can neither be repaired nor replaced by filler are left
+    // out of every recording; the counter gap they leave splits the
+    // recording there.
     let ledgers = Ledgers {
         processed: originals.join(PROCESSED_LEDGER),
         damaged: originals.join(DAMAGED_LEDGER),
     };
     let mut usable = Vec::new();
     for clip in clips {
-        if clip.probe.is_none() || (clip.bad && !black_supported(&clip)) {
+        if clip.probe.is_none() || (clip.filler() && !black_supported(&clip)) {
             log(format!("unusable video {}", clip.path.display()));
             fs::create_dir_all(out_dir)?;
             report
@@ -1064,16 +1249,18 @@ pub fn stitch_with(
             usable.push(clip);
         }
     }
-    let clips = usable;
+    let mut clips = usable;
     let groups = group(&clips);
+    borrow_params(&mut clips, &groups);
+    let clips = clips;
     fs::create_dir_all(out_dir)?;
 
-    // A damaged file that is a recording on its own is not replaced by
-    // black: the recording is the file itself, unchanged.
+    // A damaged file beyond repair that is a recording on its own is not
+    // replaced by black: the recording is the file itself, unchanged.
     let mut outputs: Vec<(usize, PathBuf)> = Vec::new();
     for (n, g) in groups.iter().enumerate() {
         if let [i] = g[..] {
-            if clips[i].bad {
+            if clips[i].filler() {
                 let clip = &clips[i];
                 let target = link_or_copy(&clip.path, out_dir, &output_name(&[clip]))?;
                 set_mtime_like(&target, &clip.path);
@@ -1089,7 +1276,7 @@ pub fn stitch_with(
             }
         }
     }
-    let lone_bad = |g: &Vec<usize>| g.len() == 1 && clips[g[0]].bad;
+    let lone_bad = |g: &Vec<usize>| g.len() == 1 && clips[g[0]].filler();
     let groups: Vec<(usize, &Vec<usize>)> = groups
         .iter()
         .enumerate()
@@ -1138,6 +1325,7 @@ fn finish_recording(
     out_dir: &Path,
     ledgers: &Ledgers,
     report: &mut Report,
+    filled: &[String],
 ) -> Result<()> {
     set_mtime_like(target, &members[members.len() - 1].path);
     log(format!(
@@ -1148,13 +1336,16 @@ fn finish_recording(
     for clip in members {
         util::append_line(&ledgers.processed, &clip.name)?;
         if clip.bad {
-            // The recording has black in its place; the damaged file
-            // itself goes next to it unchanged.
+            // The recording has it repaired, or black in its place; the
+            // damaged file itself goes next to it unchanged.
             report
                 .as_is
                 .push(link_or_copy(&clip.path, out_dir, &clip.name)?);
             util::append_line(&ledgers.damaged, &clip.name)?;
             report.damaged.push(clip.name.clone());
+            if !filled.contains(&clip.name) {
+                report.repaired.push(clip.name.clone());
+            }
         }
     }
     Ok(())
@@ -1172,10 +1363,12 @@ fn stream_copy(
     cancel: &AtomicBool,
     progress: &dyn Progress,
 ) -> Result<()> {
+    // Joined: several clips, or one that needs repairing.
+    let needs_join = |g: &Vec<usize>| g.len() > 1 || clips[g[0]].bad;
     let joined = || {
         groups
             .iter()
-            .filter(|(_, g)| g.len() > 1)
+            .filter(|(_, g)| needs_join(g))
             .flat_map(|(_, g)| g.iter())
     };
     progress.set_total(
@@ -1185,7 +1378,7 @@ fn stream_copy(
     progress.set_total(
         StageKind::Black,
         joined()
-            .filter(|&&i| clips[i].bad)
+            .filter(|&&i| clips[i].filler())
             .map(|&i| clips[i].duration())
             .sum(),
     );
@@ -1198,32 +1391,45 @@ fn stream_copy(
         let members: Vec<&Clip> = g.iter().map(|&i| &clips[i]).collect();
         let name = output_name(&members);
         progress.detail(format!("Recording {}/{}: {name}", k + 1, groups.len()));
-        let target = if g.len() > 1 {
+        let mut filled = Vec::new();
+        let target = if needs_join(g) {
             let target = reserve_output(out_dir, &name)?;
-            if let Err(e) = join(&members, &target, out_dir, cancel, progress) {
-                let _ = fs::remove_file(&target);
-                return Err(e);
+            match join(&members, &target, out_dir, cancel, progress) {
+                Ok(f) => filled = f,
+                Err(e) => {
+                    let _ = fs::remove_file(&target);
+                    return Err(e);
+                }
             }
             target
         } else {
             // Recordings of one file are hard links: no extra space.
             link_or_copy(&members[0].path, out_dir, &name)?
         };
-        finish_recording(&members, &target, out_dir, ledgers, report)?;
+        finish_recording(&members, &target, out_dir, ledgers, report, &filled)?;
         outputs.push((n, target));
     }
     Ok(())
 }
 
-/// Bytes decoded once more to verify recordings that contain filler.
+/// Bytes decoded once more to verify recordings with a damaged clip in
+/// them (repaired, or replaced by filler).
 fn verify_total(clips: &[Clip], groups: &[(usize, &Vec<usize>)]) -> f64 {
     groups
         .iter()
-        .filter(|(_, g)| g.len() > 1 && g.iter().any(|&i| clips[i].bad))
+        .filter(|(_, g)| g.iter().any(|&i| clips[i].bad))
         .flat_map(|(_, g)| g.iter())
-        .filter(|&&i| !clips[i].bad)
+        .filter(|&&i| !clips[i].filler())
         .map(|&i| clips[i].size as f64)
         .sum()
+}
+
+/// Pixels per second of a clip's video, relative to 4K60.
+fn work_per_second(clip: &Clip) -> f64 {
+    let Some(p) = &clip.probe else { return 1.0 };
+    let v = &p.video;
+    let pixels = v["width"].as_f64().unwrap_or(3840.0) * v["height"].as_f64().unwrap_or(2160.0);
+    (pixels * fps_of(v) / (3840.0 * 2160.0 * 60.0)).clamp(0.01, 16.0)
 }
 
 /// Hands encode units to GPU slots; see [`crate::schedule`].
@@ -1276,8 +1482,9 @@ impl Scheduler {
     }
 }
 
-/// A finished encode unit: the clip it stands for and its part file.
-type Done = (usize, Result<(PathBuf, Probe)>);
+/// A finished encode unit: the clip it stands for, its part file, the
+/// part's probe and whether the part is black filler.
+type Done = (usize, Result<(PathBuf, Probe, bool)>);
 
 /// The recordings re-encoded to AV1 on the GPUs. Every clip of every
 /// recording (or the black filler for a damaged one) is one unit of work;
@@ -1301,10 +1508,17 @@ fn reencode(
     let quality = gpu::quality();
     // Units are the clips in the recordings, numbered as in `clips`.
     let units: Vec<usize> = groups.iter().flat_map(|(_, g)| g.iter().copied()).collect();
-    let sizes: Vec<f64> = units
+    let secs: Vec<f64> = units
         .iter()
         .map(|&i| clips[i].duration().max(0.01))
         .collect();
+    // The scheduler measures work in seconds of 4K60 video, so a GPU's
+    // speed does not depend on the resolution of what it happened to get.
+    let weight: Vec<f64> = units.iter().map(|&i| work_per_second(&clips[i])).collect();
+    let sizes: Vec<f64> = secs.iter().zip(&weight).map(|(s, w)| s * w).collect();
+    // Repairs (frames repeated over gaps) and filler (one frame repeated)
+    // encode much faster than footage: they do not teach the GPU's speed.
+    let learn: Vec<bool> = units.iter().map(|&i| !clips[i].bad).collect();
     let group_of_clip: HashMap<usize, usize> = groups
         .iter()
         .enumerate()
@@ -1314,7 +1528,9 @@ fn reencode(
     let default = StageKind::Transcode.default_rate() / gpu::STREAMS_PER_GPU as f64;
     let priors = gpu::remembered_speeds(gpus, default);
     let sched = Scheduler {
-        board: Mutex::new(Board::new(sizes.clone(), &priors, gpu::STREAMS_PER_GPU)),
+        board: Mutex::new(
+            Board::new(sizes.clone(), &priors, gpu::STREAMS_PER_GPU).learning_from(learn),
+        ),
         wake: std::sync::Condvar::new(),
     };
     let joined = || {
@@ -1323,7 +1539,7 @@ fn reencode(
             .filter(|(_, g)| g.len() > 1)
             .flat_map(|(_, g)| g.iter())
     };
-    progress.set_total(StageKind::Transcode, sizes.iter().sum());
+    progress.set_total(StageKind::Transcode, secs.iter().sum());
     progress.set_total(StageKind::Black, 0.0);
     progress.set_total(
         StageKind::Join,
@@ -1335,7 +1551,7 @@ fn reencode(
     log(format!(
         "encoding {} clips ({}) to AV1 on {}",
         units.len(),
-        util::duration(sizes.iter().sum()),
+        util::duration(secs.iter().sum()),
         names.join(", ")
     ));
 
@@ -1347,7 +1563,7 @@ fn reencode(
     std::thread::scope(|s| -> Result<()> {
         for slot in 0..gpus.len() * gpu::STREAMS_PER_GPU {
             let tx = tx.clone();
-            let (sched, halt, scratch, units) = (&sched, &halt, &scratch, &units);
+            let (sched, halt, scratch, units, weight) = (&sched, &halt, &scratch, &units, &weight);
             let gpu = &gpus[slot / gpu::STREAMS_PER_GPU];
             s.spawn(move || {
                 while let Some(u) = sched.next(slot, halt) {
@@ -1362,7 +1578,7 @@ fn reencode(
                         Av1 { gpu, quality },
                         halt,
                         |secs| {
-                            done += secs;
+                            done += secs * weight[u];
                             progress.advance(StageKind::Transcode, secs);
                             sched.update(slot, done, started.elapsed());
                         },
@@ -1383,7 +1599,7 @@ fn reencode(
                             started.elapsed().as_secs_f64(),
                             clip.duration() / started.elapsed().as_secs_f64().max(1e-3)
                         ));
-                        let _ = tx.send((units[u], result.map(|p| (part, p))));
+                        let _ = tx.send((units[u], result.map(|(p, filled)| (part, p, filled))));
                     } else if halt.load(Ordering::Relaxed) {
                         break;
                     }
@@ -1447,7 +1663,7 @@ fn collect(
     progress: &dyn Progress,
 ) -> Result<()> {
     use std::sync::mpsc::RecvTimeoutError;
-    let mut parts: HashMap<usize, (PathBuf, Probe)> = HashMap::new();
+    let mut parts: HashMap<usize, (PathBuf, Probe, bool)> = HashMap::new();
     let mut missing: Vec<usize> = groups.iter().map(|(_, g)| g.len()).collect();
     let mut finished = 0;
     let total_units: usize = missing.iter().sum();
@@ -1524,12 +1740,17 @@ fn collect(
             let _ = fs::remove_file(&target);
             return Err(e);
         }
+        let filled: Vec<String> = g
+            .iter()
+            .filter(|&i| parts[i].2)
+            .map(|&i| clips[i].name.clone())
+            .collect();
         for &i in g {
-            if let Some((p, _)) = parts.remove(&i) {
+            if let Some((p, _, _)) = parts.remove(&i) {
                 let _ = fs::remove_file(p);
             }
         }
-        finish_recording(&members, &target, out_dir, ledgers, report)?;
+        finish_recording(&members, &target, out_dir, ledgers, report, &filled)?;
         outputs.push((n, target));
         finished += 1;
     }
@@ -1594,6 +1815,7 @@ mod tests {
                 frames: None,
             }),
             bad: false,
+            repair: None,
         }
     }
 
@@ -1667,6 +1889,19 @@ mod tests {
         assert_eq!(group(&clips).len(), 2, "1-2 join, 3 starts a new one");
         clips[1].probe.as_mut().unwrap().signature = "hevc".into();
         assert_eq!(group(&clips).len(), 3);
+    }
+
+    #[test]
+    fn unknown_stream_fields_match_anything() {
+        let good = r#""video","h264","High",640,360,"yuvj420p";"audio","aac","LC""#;
+        let dead = r#""video","h264","unknown",640,360,"unknown";"audio","aac","LC""#;
+        let other = r#""video","h264","High",1920,1080,"yuvj420p";"audio","aac","LC""#;
+        assert!(signatures_match(good, dead));
+        assert!(!signatures_match(dead, other));
+        assert!(!signatures_match(
+            good,
+            r#""video","h264","High",640,360,"yuvj420p""#
+        ));
     }
 
     #[test]

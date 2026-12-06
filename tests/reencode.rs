@@ -53,12 +53,34 @@ fn segment(dir: &Path, name: &str, secs: u32) -> PathBuf {
     path
 }
 
-fn corrupt(path: &Path) {
-    let mut data = fs::read(path).unwrap();
-    let mid = data.len() / 2;
-    for b in &mut data[mid..mid + 4096] {
-        *b = 0xFF;
+/// Byte range of the payload of the top-level `mdat` box.
+fn mdat(data: &[u8]) -> std::ops::Range<usize> {
+    let mut at = 0;
+    while at + 8 <= data.len() {
+        let size = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        if &data[at + 4..at + 8] == b"mdat" {
+            return at + 8..at + size;
+        }
+        at += size;
     }
+    panic!("no mdat");
+}
+
+/// The usual card damage: two 4 KiB blocks in the middle of the media data
+/// that were never written (zeros). Repairable.
+fn hole(path: &Path) {
+    let mut data = fs::read(path).unwrap();
+    let m = mdat(&data);
+    let at = (m.start + m.len() / 2) & !4095;
+    data[at..at + 8192].fill(0);
+    fs::write(path, data).unwrap();
+}
+
+/// No intact frame left: all media data zeroed. Beyond repair.
+fn destroy(path: &Path) {
+    let mut data = fs::read(path).unwrap();
+    let m = mdat(&data);
+    data[m].fill(0);
     fs::write(path, data).unwrap();
 }
 
@@ -121,8 +143,8 @@ fn reencodes_to_av1_on_every_capable_gpu() {
     let out = tmp.path().join("videos");
     fs::create_dir_all(&originals).unwrap();
 
-    // Recording 1: 60 + 60 (damaged) + 60 + 10 s. Recording 2: a lone 5 s
-    // clip. Recording 3: a lone damaged clip.
+    // Recording 1: 60 + 60 (with a hole: repaired) + 60 + 10 s. Recording
+    // 2: a lone 5 s clip. Recording 3: a lone clip beyond repair.
     let files = vec![
         segment(&originals, "20260101100000_000001A.MP4", 60),
         segment(&originals, "20260101100100_000002A.MP4", 60),
@@ -131,8 +153,8 @@ fn reencodes_to_av1_on_every_capable_gpu() {
         segment(&originals, "20260101100400_000005A.MP4", 5),
         segment(&originals, "20260101100500_000006A.MP4", 8),
     ];
-    corrupt(&files[1]);
-    corrupt(&files[5]);
+    hole(&files[1]);
+    destroy(&files[5]);
 
     let progress = Recorder::default();
     let report = stitch::stitch_with(
@@ -164,6 +186,7 @@ fn reencodes_to_av1_on_every_capable_gpu() {
         damaged,
         ["20260101100100_000002A.MP4", "20260101100500_000006A.MP4"]
     );
+    assert_eq!(report.repaired, ["20260101100100_000002A.MP4"]);
 
     // Recordings 1 and 2 are AV1, last the right time, decode cleanly.
     for (out, secs, frames) in [

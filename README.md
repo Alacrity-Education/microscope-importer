@@ -72,10 +72,12 @@ reader while its videos are still being stitched:
   software: without a capable GPU the recordings are lossless stream copies.
 - Never interleave two sessions, even when the camera clock was reset at a
   power cycle: segments only join when the file counter goes up by one.
-- Decode every video once and replace a damaged segment by black video with a
-  note naming the file, so the recording keeps its length and the rest of it
-  plays. The damaged file is placed next to the recording, unchanged. A
-  damaged file that is a recording on its own is that recording, unchanged.
+- Decode every video once and repair damaged segments: the broken packets
+  and the frames depending on them are cut out (a short freeze when
+  re-encoding), everything else is kept. Only a segment without one intact
+  frame becomes black video with a note naming the file, so the recording
+  keeps its length. The damaged file is placed next to the recording,
+  unchanged.
 - Keep every original in a hidden folder, never copy a file twice (checksums
   decide on a name collision), never stitch a video twice.
 - Leave the card empty for the next session: once everything is copied and
@@ -198,12 +200,14 @@ used, never a software encoder:
    while the encode stays on the GPU. A GPU whose encode fails is not used
    for the rest of the import and its unit goes to another one.
 5. **Rank** the GPUs by the speed they reach while their streams run
-   (seconds of video per second). A free stream takes the largest unit it
+   (seconds of 4K60-equivalent video per second, so the resolution of what a
+   GPU happened to get does not count; repairs and filler, which repeat
+   frames and encode far faster, do not count either). A free stream takes the largest unit it
    can finish before the projected end of the whole job; near the end, a
    slow GPU leaves a large unit to a faster one that would finish it sooner
    even after its current unit, so the import does not end with one long
    encode on the slowest GPU. The speeds are remembered in
-   `~/.local/state/microscope-importer/gpu-speeds`, so the next import
+   `~/.local/state/microscope-importer/gpu-speeds-4k60`, so the next import
    ranks the GPUs from the start.
 6. **Join** a recording as soon as its last part is encoded, while the GPUs
    carry on with the others. Every part has to last as long as its segment
@@ -214,26 +218,51 @@ The originals in `.originalframes` are kept as before.
 
 ### Damaged files
 
-A segment that decodes with errors (an SD card write error, a card pulled
-while recording) is replaced in the recording by black video and silence of
-the same length, encoded with the camera's resolution, frame rate, pixel
-format and colour settings so it splices into the stream copy (encoded
-with the GPU's AV1 encoder like the other parts when re-encoding), and
-showing
+A segment that decodes with errors is analysed and **repaired**. The usual
+damage is a few disk blocks that never reached the card (an SD card write
+error, a card pulled while recording): the file is intact except for
+packets that are partly zeros. Players such as mpv hide this; the frames
+after such a packet smear until the next keyframe.
+
+A video packet is broken when its NAL units do not exactly fill it, or its
+payload holds `00 00 00`, `00 00 01` or `00 00 02` (sequences H.264 and HEVC
+never contain - this is how zeroed blocks show), or decoding it gives no
+frame; an audio packet is broken when decoding it gives no frame. Each
+broken video packet is cut out together with the packets after it up to
+the next intact keyframe - exactly the frames that depend on it - and
+broken audio packets on their own. The cut happens before the decoder, by
+byte position, so it never sees damaged data:
+
+* re-encoding to AV1, the gap is filled by repeating the last good frame
+  (the first good one if the gap is at the start): a short freeze instead
+  of a smear, and the recording keeps its length and frame count;
+* as a stream copy, the packets are left out: players hold the last frame
+  across the gap.
+
+On the real card damage this keeps 3557 of 3600 frames of a minute (a
+run of zeros across two packets, 0.7 s up to the next keyframe).
+
+A repaired segment has to decode cleanly. Only a segment without a single
+intact video frame, or whose repair fails, is replaced in the recording by
+black video and silence of the same length, encoded with the camera's
+resolution, frame rate, pixel format and colour settings so it splices in
+(with the GPU's AV1 encoder like the other parts when re-encoding; stream
+parameters ffprobe cannot read from such a file are taken from the other
+segments of the recording), and showing
 
 > Source file - check original footage
 > 20281013211244_000034A.MP4
 
-A recording that contains filler is decoded once more as a whole before it
-is accepted. The damaged file itself is placed unchanged next to the
-recordings, so whatever is still playable in it is at hand, and it is listed
-in `.originalframes/<card>/damaged.txt`. A file ffprobe cannot read at all is
+A recording with a damaged segment in it is decoded once more as a whole
+before it is accepted. The damaged file itself is always placed unchanged
+next to the recordings, and it is listed in
+`.originalframes/<card>/damaged.txt`. A file ffprobe cannot read at all is
 left out of the recording (which splits there) and placed next to the
 recordings the same way.
 
-A damaged file that is not joined with anything - a recording of one
-segment - is not replaced by black: the recording is the damaged file itself,
-unchanged (and not re-encoded), so whatever plays in it is the recording.
+A damaged file beyond repair that is not joined with anything - a recording
+of one segment - is not replaced by black: the recording is the damaged file
+itself, unchanged.
 
 ### Progress and time estimate
 
@@ -279,6 +308,7 @@ One screen: a box per card, the selected one with a thick cyan border.
 | `🗑 Deleting imported files from the SD card…` | everything is copied and verified; clearing the card |
 | `✔ Can remove SD card  Stitching videos…` | the card is unmounted, stitching runs from the copies |
 | `AV1 on 3 GPUs: 4/10 clips  GPU 04:00 3.7×  iGPU 3.5×` | encoding; the GPUs fastest first, with their measured speed |
+| `Analysing damaged 2028…_000024A.MP4` | finding what to cut out of a damaged video to repair it |
 | `Removed, Stitching videos...` | the card was taken out; the box stays until stitching is done |
 | `✔ Done` | finished; a removed card's box disappears after 15 s |
 | `⚠ Unmount failed - eject manually` | something held the card open |
@@ -297,7 +327,7 @@ One screen: a box per card, the selected one with a thick cyan border.
 | `~/Videos/Microscope/.originalframes/<card>/damaged.txt` | damaged and unreadable videos |
 | `~/.local/state/microscope-importer/import.log` | what every import did |
 | `~/.local/state/microscope-importer/calibration` | the learned stage rates |
-| `~/.local/state/microscope-importer/gpu-speeds` | the measured speed of every GPU, by PCI address |
+| `~/.local/state/microscope-importer/gpu-speeds-4k60` | the measured speed of every GPU, by PCI address |
 
 ## Configuration
 
