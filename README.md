@@ -216,6 +216,9 @@ used, never a software encoder:
 
 The originals in `.originalframes` are kept as before.
 
+To re-encode recordings imported before this existed, see
+[docs/reencode-existing-library.md](docs/reencode-existing-library.md).
+
 ### Damaged files
 
 A segment that decodes with errors is analysed and **repaired**. The usual
