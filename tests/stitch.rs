@@ -218,3 +218,43 @@ fn clean_segments_join_as_a_stream_copy() {
     let size = fs::metadata(joined).unwrap().len();
     assert!(size.abs_diff(inputs) < inputs / 50, "{size} vs {inputs}");
 }
+
+#[test]
+fn a_lone_damaged_segment_is_written_unchanged() {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not installed - skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let originals = tmp.path().join("orig");
+    let out = tmp.path().join("videos");
+    fs::create_dir_all(&originals).unwrap();
+    // A short damaged clip, 20 s after a clean one: a recording of its own.
+    let files = vec![
+        segment(&originals, "20260101100000_000001C.MP4", 10),
+        segment(&originals, "20260101100030_000002C.MP4", 10),
+    ];
+    corrupt(&files[1]);
+    let progress = Recorder::default();
+    let report =
+        stitch::stitch(&files, &originals, &out, &AtomicBool::new(false), &progress).unwrap();
+    assert_eq!(
+        report.damaged,
+        vec!["20260101100030_000002C.MP4".to_owned()]
+    );
+    assert_eq!(report.outputs.len(), 2);
+    // The recording is the damaged file itself, not black filler...
+    let lone = &report.outputs[1];
+    assert_eq!(
+        lone.file_name().unwrap().to_string_lossy(),
+        "2026-01-01_10-00-30_000002C.mp4"
+    );
+    assert_eq!(fs::read(lone).unwrap(), fs::read(&files[1]).unwrap());
+    // ...and it is not placed a second time under its own name.
+    assert!(report.as_is.is_empty(), "{:?}", report.as_is);
+    assert!(!out.join("20260101100030_000002C.MP4").exists());
+    let advanced = progress.advanced.lock().unwrap();
+    assert!(!advanced.iter().any(|(k, _)| *k == StageKind::Black));
+    let damaged = fs::read_to_string(originals.join(stitch::DAMAGED_LEDGER)).unwrap();
+    assert_eq!(damaged.trim(), "20260101100030_000002C.MP4");
+}

@@ -28,15 +28,19 @@ pub enum StageKind {
     Join,
     /// Decoding outputs that contain black filler once more (bytes).
     Verify,
+    /// Re-encoding to AV1 on the GPUs, all of them together (seconds of
+    /// video).
+    Transcode,
 }
 
 impl StageKind {
-    pub const ALL: [StageKind; 5] = [
+    pub const ALL: [StageKind; 6] = [
         StageKind::Copy,
         StageKind::Check,
         StageKind::Black,
         StageKind::Join,
         StageKind::Verify,
+        StageKind::Transcode,
     ];
 
     fn index(self) -> usize {
@@ -50,6 +54,7 @@ impl StageKind {
             StageKind::Black => "black",
             StageKind::Join => "join",
             StageKind::Verify => "verify",
+            StageKind::Transcode => "transcode",
         }
     }
 
@@ -61,12 +66,13 @@ impl StageKind {
             StageKind::Black => 4.0,
             StageKind::Join => 130e6,
             StageKind::Verify => 100e6,
+            StageKind::Transcode => 4.0,
         }
     }
 
     /// Whether the unit is bytes (so the rate can be shown as MB/s).
     pub fn is_bytes(self) -> bool {
-        self != StageKind::Black
+        !matches!(self, StageKind::Black | StageKind::Transcode)
     }
 }
 

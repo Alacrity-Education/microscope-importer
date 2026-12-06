@@ -221,6 +221,7 @@ fn stats_line(s: &mut JobState) -> Line<'static> {
     let stage = s.est.current();
     let rate = match s.est.current_rate() {
         Some((k, r)) if k.is_bytes() => format!("{:.1} MB/s", r / MB),
+        Some((StageKind::Transcode, r)) => format!("{r:.1}× realtime"),
         Some(_) => "encoding".into(),
         None => "--".into(),
     };
@@ -242,8 +243,11 @@ fn stats_line(s: &mut JobState) -> Line<'static> {
             | Phase::CopyingVideos
             | Phase::Clearing
     );
+    let encode_left = s.est.total(StageKind::Transcode) - s.est.done(StageKind::Transcode);
     let (left, left_label) = if copying || s.phase == Phase::Done {
-        (s.copy_total.saturating_sub(s.copied), " left to copy")
+        (gb(s.copy_total.saturating_sub(s.copied)), " left to copy")
+    } else if stage == Some(StageKind::Transcode) && encode_left > 0.0 {
+        (util::duration(encode_left), " of video left to encode")
     } else {
         // Video data not yet written into a recording (re-read once more
         // while a recording with black filler is verified).
@@ -253,7 +257,7 @@ fn stats_line(s: &mut JobState) -> Line<'static> {
             StageKind::Join
         };
         (
-            (s.est.total(k) - s.est.done(k)).max(0.0) as u64,
+            gb((s.est.total(k) - s.est.done(k)).max(0.0) as u64),
             " left to stitch",
         )
     };
@@ -261,10 +265,7 @@ fn stats_line(s: &mut JobState) -> Line<'static> {
     spans.extend(stat(rate_label, rate, Color::Yellow));
     spans.extend(stat("ETA ", eta, Color::Cyan));
     spans.extend(stat("total ", gb(s.copy_total), Color::White));
-    spans.push(Span::styled(
-        gb(left),
-        Style::new().fg(Color::Magenta).bold(),
-    ));
+    spans.push(Span::styled(left, Style::new().fg(Color::Magenta).bold()));
     spans.push(Span::styled(left_label, Style::new().dim()));
     Line::from(spans)
 }

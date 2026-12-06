@@ -20,6 +20,8 @@ Depends: ${shlibs:Depends},
          ffmpeg,
          udisks2,
          util-linux
+Recommends: intel-media-va-driver-non-free | intel-media-va-driver,
+            libmfx-gen1.2
 Description: import footage from microscope SD cards and stitch video segments
  Microscope Importer is a terminal application that lists every SD card
  attached to the computer, mounted or not. Selecting a card imports all of

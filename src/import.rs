@@ -14,6 +14,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::devices::Device;
 use crate::estimate::{Estimator, StageKind};
+use crate::gpu;
 use crate::paths::{Calibration, Paths};
 use crate::stitch::{self, Cancelled, Progress, PROCESSED_LEDGER};
 use crate::udisks;
@@ -546,6 +547,16 @@ fn run(job: &Job, paths: &Paths) -> Result<()> {
                 video_files.push(path);
             }
         }
+        if is_photo {
+            // Every photo is verified and under its real name before the
+            // first video byte is read: they are usable right away.
+            log(format!(
+                "{}: {} photos ready in {}",
+                dev.dev,
+                photos.len(),
+                dest.display()
+            ));
+        }
     }
     job.update(|s| s.est.finish(StageKind::Copy));
     log(format!(
@@ -598,8 +609,29 @@ fn run(job: &Job, paths: &Paths) -> Result<()> {
         }
     }
 
+    job.set_phase(Phase::Stitching, "Looking for GPUs to encode AV1");
+    let gpus = if to_stitch.is_empty() {
+        Vec::new()
+    } else {
+        gpu::plan()
+    };
+    if !gpus.is_empty() {
+        // First guess: every video is encoded (seconds from the bitrate the
+        // camera records at, refined once the headers are read).
+        job.update(|s| {
+            s.est
+                .set_total(StageKind::Transcode, to_stitch_bytes as f64 / 5e6)
+        });
+    }
     job.set_phase(Phase::Stitching, "Stitching videos");
-    let report = stitch::stitch(&to_stitch, &originals, &paths.videos, &job.cancel, job)?;
+    let report = stitch::stitch_with(
+        &to_stitch,
+        &originals,
+        &paths.videos,
+        &gpus,
+        &job.cancel,
+        job,
+    )?;
     job.update(|s| {
         s.recordings = report.outputs.len();
         s.damaged = report.damaged;

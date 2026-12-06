@@ -16,7 +16,8 @@ can be imported at the same time.
 
 Photos (jpg, jpeg, png) go to ~/Pictures/Microscope. Videos (mp4) are copied
 to ~/Videos/Microscope/.originalframes/<card>/ and the camera's 1-20 minute
-segments are stitched losslessly into whole recordings in ~/Videos/Microscope.
+segments are stitched into whole recordings in ~/Videos/Microscope, re-encoded
+to AV1 on every capable, idle Intel GPU (stream copies without one).
 Once everything is copied and verified by checksum, the imported files are
 deleted from the card and it is unmounted.
 
@@ -24,6 +25,9 @@ ENVIRONMENT:
     MICROSCOPE_IMPORTER_VIDEOS     videos destination  (default ~/Videos/Microscope)
     MICROSCOPE_IMPORTER_PICTURES   photos destination  (default ~/Pictures/Microscope)
     MICROSCOPE_IMPORTER_LOOP=1     also offer loop devices (for testing with card images)
+    MICROSCOPE_IMPORTER_REENCODE=0 keep stream copies, no AV1 re-encode
+    MICROSCOPE_IMPORTER_AV1_QUALITY  AV1 quality, lower is better (default 26)
+    MICROSCOPE_IMPORTER_GPUS       only these GPUs (PCI addresses or renderD names, comma separated)
 
 Log: ~/.local/state/microscope-importer/import.log
 ";

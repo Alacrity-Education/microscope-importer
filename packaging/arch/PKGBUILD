@@ -13,6 +13,10 @@ license=(AGPL-3.0-or-later)
 # and unmounting as a normal user) and lsblk (finding cards). The font of
 # the note on the black filler is compiled in.
 depends=(gcc-libs glibc ffmpeg udisks2 util-linux)
+# The AV1 re-encode runs on Intel GPUs only (never in software); without a
+# working VA-API / oneVPL stack the recordings stay stream copies.
+optdepends=('intel-media-driver: VA-API driver for AV1 encoding on Intel GPUs'
+            'vpl-gpu-rt: Quick Sync (oneVPL) runtime for AV1 encoding on Intel GPUs')
 makedepends=(cargo git)
 # The end-to-end stitching tests generate small clips with ffmpeg; without
 # it they skip themselves.

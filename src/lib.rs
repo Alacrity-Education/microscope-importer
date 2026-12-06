@@ -4,8 +4,10 @@
 pub mod app;
 pub mod devices;
 pub mod estimate;
+pub mod gpu;
 pub mod import;
 pub mod paths;
+pub mod schedule;
 pub mod stitch;
 pub mod udisks;
 pub mod ui;
