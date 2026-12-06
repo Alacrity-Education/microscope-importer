@@ -1,7 +1,7 @@
 # Maintainer: lucaci32u4 <lucaci32u4@gmail.com>
 
 pkgname=microscope-importer
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Import photos and videos from microscope SD cards and stitch the split video segments"
 arch=(x86_64)

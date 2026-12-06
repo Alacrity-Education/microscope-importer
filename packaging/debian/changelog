@@ -1,3 +1,13 @@
+microscope-importer (0.2.0-1) unstable; urgency=medium
+
+  * Re-encode recordings to AV1 on Intel GPUs (Quick Sync / VA-API), on
+    every capable, idle GPU in parallel, ranked by measured speed.
+  * Repair damaged videos: cut out broken packets and the frames depending
+    on them; black filler only when no frame is intact.
+  * A lone damaged segment beyond repair is kept as the original.
+
+ -- lucaci32u4 <lucaci32u4@gmail.com>  Sun, 06 Dec 2026 06:30:00 +0200
+
 microscope-importer (0.1.0-1) unstable; urgency=medium
 
   * Initial release.
